@@ -3,9 +3,10 @@ Fetal Head Extractor (two pages):
   Page 1  Home      process overview picture + short explanation + "Start analysis" button
   Page 2  Analyze   upload an ultrasound image -> extracted fetal head, outline, processing steps, head circumference
 
-Supports both:
-  - Full AI mode: when best.pt (or CKPT env var) is present alongside torch/torchvision
-  - Demo/UI mode: when no checkpoint (or torch) is present, runs a lightweight preview so the website still works
+Supports:
+  - ONNX mode: lightweight inference via onnxruntime + model.onnx (fits Render 512 MB free tier)
+  - PyTorch mode: when best.pt (or CKPT env var) is present alongside torch/torchvision
+  - Demo mode: lightweight OpenCV preview when no model file is present
 """
 import base64
 import inspect
@@ -23,6 +24,13 @@ import numpy as np
 from metrics import ellipse_circumference, postprocess
 
 try:
+    import onnxruntime as ort
+    HAS_ORT = True
+except ImportError:
+    ort = None
+    HAS_ORT = False
+
+try:
     import torch
     import torch.nn.functional as F
     from models2 import build_model
@@ -32,6 +40,15 @@ except ImportError:
     F = None
     build_model = None
     HAS_TORCH = False
+
+
+def find_onnx():
+    cands = [os.environ.get("ONNX_MODEL"), os.path.join(HERE, "model.onnx")]
+    for c in cands:
+        if c and os.path.exists(c):
+            print("Using ONNX model:", c)
+            return c
+    return None
 
 
 def find_ckpt():
@@ -47,25 +64,31 @@ def find_ckpt():
     return None
 
 
+ONNX_PATH = find_onnx()
 CKPT = find_ckpt()
 H, W = 256, 384                            # input size used for training
 DEV = torch.device("cuda" if (HAS_TORCH and torch.cuda.is_available()) else "cpu") if HAS_TORCH else None
 
 
-def load_model():
-    if not CKPT or not HAS_TORCH:
-        return None, "demo"
-    ck = torch.load(CKPT, map_location="cpu", weights_only=False)
-    kw = dict(ck["model_kwargs"])
-    if ck["model_name"] in ("resnet_attunet", "trans_resnet_attunet"):
-        kw["pretrained"] = False  # the weights come from the checkpoint, no ImageNet download needed
-    model = build_model(ck["model_name"], **kw)
-    model.load_state_dict(ck["state_dict"])
-    return model.to(DEV).eval(), ck["model_name"]
+def load_backend():
+    if ONNX_PATH and HAS_ORT:
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        sess = ort.InferenceSession(ONNX_PATH, sess_options=opts, providers=["CPUExecutionProvider"])
+        return ("onnx", sess, "trans_resnet_attunet")
+    if CKPT and HAS_TORCH:
+        ck = torch.load(CKPT, map_location="cpu", weights_only=False)
+        kw = dict(ck["model_kwargs"])
+        if ck["model_name"] in ("resnet_attunet", "trans_resnet_attunet"):
+            kw["pretrained"] = False  # the weights come from the checkpoint, no ImageNet download needed
+        model = build_model(ck["model_name"], **kw)
+        model.load_state_dict(ck["state_dict"])
+        return ("torch", model.to(DEV).eval(), ck["model_name"])
+    return ("demo", None, "demo")
 
 
-MODEL, MODEL_NAME = load_model()
-IS_DEMO = MODEL is None
+BACKEND, MODEL, MODEL_NAME = load_backend()
+IS_DEMO = BACKEND == "demo"
 PRETTY = {
     "unet": "U-Net",
     "attunet": "Attention U-Net",
@@ -77,23 +100,30 @@ PRETTY = {
 
 def predict_mask(gray):
     """gray uint8 (h0, w0) -> boolean head mask at the original resolution."""
-    if IS_DEMO:
-        # Lightweight OpenCV fallback for UI-only hosting without best.pt
-        h0, w0 = gray.shape
-        blur = cv2.GaussianBlur(gray, (9, 9), 0)
-        _, th = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        mask = postprocess(th > 0)
-        if mask.sum() < 0.02 * h0 * w0:
-            yy, xx = np.ogrid[:h0, :w0]
-            mask = ((xx - w0 / 2) / (0.28 * w0)) ** 2 + ((yy - h0 / 2) / (0.24 * h0)) ** 2 <= 1.0
-        return mask
-
     h0, w0 = gray.shape
-    x = cv2.resize(gray, (W, H), interpolation=cv2.INTER_LINEAR).astype(np.float32)
-    x = torch.from_numpy((x / 255.0 - 0.5) / 0.5)[None, None].to(DEV)
-    with torch.no_grad():
-        logits = F.interpolate(MODEL(x), size=(h0, w0), mode="bilinear", align_corners=False)
-        return postprocess((torch.sigmoid(logits)[0, 0] > 0.5).cpu().numpy())
+    if BACKEND == "onnx":
+        x = cv2.resize(gray, (W, H), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        x = ((x / 255.0 - 0.5) / 0.5)[None, None, :, :]
+        logits = MODEL.run(None, {"input": x})[0][0, 0]
+        logits = cv2.resize(logits, (w0, h0), interpolation=cv2.INTER_LINEAR)
+        prob = 1.0 / (1.0 + np.exp(-np.clip(logits, -50.0, 50.0)))
+        return postprocess(prob > 0.5)
+
+    if BACKEND == "torch":
+        x = cv2.resize(gray, (W, H), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        x = torch.from_numpy((x / 255.0 - 0.5) / 0.5)[None, None].to(DEV)
+        with torch.no_grad():
+            logits = F.interpolate(MODEL(x), size=(h0, w0), mode="bilinear", align_corners=False)
+            return postprocess((torch.sigmoid(logits)[0, 0] > 0.5).cpu().numpy())
+
+    # Lightweight OpenCV fallback for UI-only hosting without a model file
+    blur = cv2.GaussianBlur(gray, (9, 9), 0)
+    _, th = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    mask = postprocess(th > 0)
+    if mask.sum() < 0.02 * h0 * w0:
+        yy, xx = np.ogrid[:h0, :w0]
+        mask = ((xx - w0 / 2) / (0.28 * w0)) ** 2 + ((yy - h0 / 2) / (0.24 * h0)) ** 2 <= 1.0
+    return mask
 
 
 # ----------------------------------------------------------------------------- results
@@ -143,7 +173,7 @@ def process(img, pixel_size):
     overlay = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
     cv2.drawContours(overlay, [c], -1, (0, 200, 0), 2)
 
-    demo_note = " <b>(UI Demo Mode: add best.pt for real AI predictions.)</b>" if IS_DEMO else ""
+    demo_note = " <b>(UI Demo Mode: add model.onnx or best.pt for real AI predictions.)</b>" if IS_DEMO else ""
     result = cards([("Measurements", "n/a")], "The head outline was too small for an ellipse fit." + demo_note)
     if len(c) >= 5:
         ell = cv2.fitEllipse(c)
