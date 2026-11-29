@@ -1,5 +1,6 @@
-﻿onnxruntime
+fastapi
+uvicorn
+python-multipart
+onnxruntime
 opencv-python-headless
 numpy
-scipy
-gradio
