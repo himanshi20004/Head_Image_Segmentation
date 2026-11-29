@@ -1,10 +1,10 @@
 @"
 .venv/
 __pycache__/
-*.pyc
-data/
-csv_to_images/
-runs/
-*.pt
+data//
+wheels/
 *.zip
 "@ | Out-File -Encoding utf8 .gitignore
+venv/
+__pycache__/
+*.pyc
