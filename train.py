@@ -65,9 +65,9 @@ def train_one(name, args, splits, device):
     mk = lambda split, tf: HC18Dataset(args.root, splits[split], tf, in_channels=args.in_channels)
     g = torch.Generator().manual_seed(args.seed)
     train_dl = DataLoader(mk("train", get_train_transforms()), args.batch_size, shuffle=True, drop_last=True,
-                          num_workers=args.workers, pin_memory=True, worker_init_fn=worker_init_fn, generator=g)
+                          num_workers=args.workers, pin_memory=(device.type == "cuda"), worker_init_fn=worker_init_fn, generator=g)
     val_dl = DataLoader(mk("val", get_eval_transforms()), args.batch_size, shuffle=False,
-                        num_workers=args.workers, pin_memory=True)
+                        num_workers=args.workers, pin_memory=(device.type == "cuda"))
  
     criterion = BCEDiceLoss(args.w_bce, args.w_dice)
     adv_criterion = None  # extra training loss, used only by models that return a dict (advunet, hatunet)
@@ -143,8 +143,11 @@ def main():
     args = ap.parse_args()
  
     assert not (args.tag and len(args.models) > 1), "--tag needs exactly one model"
-    device = get_device()
-    print("device:", device)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("Using device:", device)
+
+    if device.type == "cuda":
+        print("GPU:", torch.cuda.get_device_name(0))
     splits = load_splits(args.root)
     for name in args.models:
         train_one(name, args, splits, device)

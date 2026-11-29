@@ -1,7 +1,10 @@
---extra-index-url https://download.pytorch.org/whl/cpu
-torch
-torchvision
-opencv-python-headless
+torch==2.10.0
+torchvision==0.25.0
 numpy
 scipy
-gradio
+pandas
+opencv-python-headless
+albumentations>=2.0
+matplotlib
+tqdm
+
