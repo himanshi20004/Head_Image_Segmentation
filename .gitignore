@@ -1,0 +1,10 @@
+@"
+.venv/
+__pycache__/
+*.pyc
+data/
+csv_to_images/
+runs/
+*.pt
+*.zip
+"@ | Out-File -Encoding utf8 .gitignore
