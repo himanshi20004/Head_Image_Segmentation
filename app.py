@@ -73,7 +73,10 @@ DEV = torch.device("cuda" if (HAS_TORCH and torch.cuda.is_available()) else "cpu
 def load_backend():
     if ONNX_PATH and HAS_ORT:
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 2
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = False
         sess = ort.InferenceSession(ONNX_PATH, sess_options=opts, providers=["CPUExecutionProvider"])
         return ("onnx", sess, "trans_resnet_attunet")
     if CKPT and HAS_TORCH:
